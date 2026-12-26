@@ -1,0 +1,36 @@
+﻿name: ARM64 Feasibility Audit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Inspect runner
+        shell: bash
+        run: |
+          echo "=== CPU ==="
+          lscpu | grep -E 'Architecture|CPU\(s\)'
+
+          echo "=== MEMORY ==="
+          free -h
+
+          echo "=== DISK ==="
+          df -h "$GITHUB_WORKSPACE"
+
+          echo "=== SDK SUBMODULE ==="
+          cat .gitmodules
+          git submodule status || true
+
+          echo "=== ANDROID AND GRAPHICS SUPPORT ==="
+          grep -RniE 'ANDROID|CMAKE_SYSTEM_NAME|D3D12|Vulkan|WIN32' \
+            CMakeLists.txt CMakePresets.json cmake src \
+            2>/dev/null | head -n 150 || true
+
+          echo "=== RECOMP MANIFEST ==="
+          cat ao2dc_manifest.toml
