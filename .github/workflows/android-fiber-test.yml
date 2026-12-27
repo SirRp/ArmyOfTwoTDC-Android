@@ -1,0 +1,105 @@
+﻿name: Android ARM64 Fiber Compile Test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'thirdparty/patches/0037-android-arm64-sdk-support.patch'
+      - '.github/workflows/android-fiber-test.yml'
+
+jobs:
+  compile-fiber:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download official SDK build kit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          curl -fL --retry 3 \
+            "https://github.com/BrewSparrow/ArmyOfTwoTDC-Recomp/releases/download/1.7/Ao2TDC-win64.zip" \
+            -o "$RUNNER_TEMP/Ao2TDC-win64.zip"
+
+          mkdir -p "$RUNNER_TEMP/sdk-kit"
+          unzip -q "$RUNNER_TEMP/Ao2TDC-win64.zip" \
+            -d "$RUNNER_TEMP/sdk-kit"
+
+          SDK_DIR="$(find "$RUNNER_TEMP/sdk-kit" \
+            -type f \
+            -path '*/thirdparty/rexglue-sdk/CMakeLists.txt' \
+            -printf '%h\n' -quit)"
+
+          test -n "$SDK_DIR"
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Apply Android ARM64 patch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$SDK_DIR"
+
+          PATCH="$GITHUB_WORKSPACE/thirdparty/patches/0037-android-arm64-sdk-support.patch"
+
+          git apply --check "$PATCH"
+          git apply --ignore-whitespace "$PATCH"
+
+          test -f src/core/fiber_android.cpp
+          test -f src/core/fiber_android.S
+
+          echo "Android SDK patch applied."
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;28.2.13676358'
+
+      - name: Compile Android ARM64 fiber C++
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
+
+          "$CLANG" \
+            -std=c++23 \
+            -Wall -Wextra \
+            -I "$SDK_DIR/include" \
+            -c "$SDK_DIR/src/core/fiber_android.cpp" \
+            -o fiber_android_cpp.o
+
+      - name: Compile Android ARM64 assembly
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
+
+          "$CLANG" \
+            -c "$SDK_DIR/src/core/fiber_android.S" \
+            -o fiber_android_asm.o
+
+      - name: Verify ARM64 symbols
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          "$LLVM/llvm-nm" -g --defined-only fiber_android_asm.o
+          "$LLVM/llvm-nm" -u fiber_android_cpp.o
+
+          "$LLVM/llvm-nm" -g --defined-only fiber_android_asm.o |
+            grep -q 'rex_fiber_switch'
+
+          "$LLVM/llvm-nm" -u fiber_android_cpp.o |
+            grep -q 'rex_fiber_switch'
+
+          echo "ARM64 fiber compilation checks passed."

@@ -1,0 +1,586 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9b3cdf5..56c66b8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -158,6 +158,12 @@ if(WIN32)
+         message(FATAL_ERROR "Unsupported Windows architecture: ${REX_TARGET_PROCESSOR}")
+     endif()
+     add_compile_definitions(REX_PLATFORM_WINDOWS=1)
++elseif(ANDROID)
++    if(NOT REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
++        message(FATAL_ERROR "Android requires ARM64 for this target: ${REX_TARGET_PROCESSOR}")
++    endif()
++    set(REX_PLATFORM "android-arm64")
++    add_compile_definitions(REX_PLATFORM_ANDROID=1 REX_PLATFORM_LINUX=1)
+ elseif(UNIX AND NOT APPLE)
+     if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+         set(REX_PLATFORM "linux-amd64")
+diff --git a/include/rex/thread/fiber.h b/include/rex/thread/fiber.h
+index 352af67..05fd820 100644
+--- a/include/rex/thread/fiber.h
++++ b/include/rex/thread/fiber.h
+@@ -1,53 +1,39 @@
++
+ /**
+  * @file        rex/thread/fiber.h
+  * @brief       Host OS fiber primitive for cooperative context switching
+  *
+- * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ * @copyright   Copyright (c) 2026 Tom Clay
+  *              All rights reserved.
+  *
+  * @license     BSD 3-Clause License
+- *              See LICENSE file in the project root for full license text.
+  */
+ 
+ #pragma once
+ 
+ #include <rex/platform.h>
+ #include <cstddef>
++#include <cstdint>
++#include <vector>
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if (REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID) || REX_PLATFORM_MAC
+ #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
+-// Darwin hides the deprecated ucontext APIs unless _XOPEN_SOURCE is defined
+-// before including <ucontext.h>.
+ #define _XOPEN_SOURCE 700
+ #endif
+ #include <ucontext.h>
+-#include <cstdint>
+-#include <vector>
+ #endif
+ 
+ namespace rex::thread {
+ 
+-/// Host OS fiber primitive.
+-/// Each guest fiber gets one Fiber. Switching preserves the entire C++ call
+-/// stack, so mid-function resume works without any LR lookup.
+ struct Fiber {
+-  /// Convert the calling thread into a fiber.
+-  /// Must be called once on a thread before any SwitchTo.
+-  /// Returns a handle for the thread's current execution context.
+   static Fiber* ConvertCurrentThread();
+ 
+-  /// Create a new fiber with its own host stack.
+-  /// entry(arg) is called when the fiber is first switched to.
+   static Fiber* Create(size_t stack_size, void (*entry)(void*), void* arg);
+ 
+-  /// Suspend the current fiber and resume target.
+-  /// Returns when another fiber calls SwitchTo back to this one.
+   static void SwitchTo(Fiber* target);
+ 
+-  /// Destroy this fiber. Must not be called while it is executing.
+   void Destroy();
+ 
+-  /// Returns the fiber currently executing on this thread, or nullptr.
+   static Fiber* Current() { return tls_current_; }
+ 
+  private:
+@@ -56,6 +42,31 @@ struct Fiber {
+ #if REX_PLATFORM_WIN32
+   void* handle_ = nullptr;
+   bool is_thread_fiber_ = false;
++
++#elif REX_PLATFORM_ANDROID
++  // Native ARM64 context is implemented in fiber_android.cpp.
++  struct Context {
++    uint64_t x19_x29[11]{};
++    uint64_t d8_d15[8]{};
++    void* sp = nullptr;
++    void* lr = nullptr;
++  };
++
++  static_assert(offsetof(Context, x19_x29) == 0);
++  static_assert(offsetof(Context, d8_d15) == 88);
++  static_assert(offsetof(Context, sp) == 152);
++  static_assert(offsetof(Context, lr) == 160);
++  static_assert(sizeof(Context) == 168);
++  static_assert(sizeof(void*) == 8);
++
++  Context context_{};
++  std::vector<uint8_t> stack_;
++  void (*entry_)(void*) = nullptr;
++  void* arg_ = nullptr;
++  bool is_thread_fiber_ = false;
++
++  static void Trampoline();
++
+ #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+   ucontext_t context_{};
+   std::vector<uint8_t> stack_;
+diff --git a/include/rex/ui/surface_android.h b/include/rex/ui/surface_android.h
+new file mode 100644
+index 0000000..1d972c9
+--- /dev/null
++++ b/include/rex/ui/surface_android.h
+@@ -0,0 +1,42 @@
++﻿#pragma once
++
++#include <android/native_window.h>
++
++#include <rex/ui/surface.h>
++
++namespace rex {
++namespace ui {
++
++class AndroidNativeWindowSurface final : public Surface {
++ public:
++  explicit AndroidNativeWindowSurface(ANativeWindow* window)
++      : window_(window) {
++    if (window_) {
++      ANativeWindow_acquire(window_);
++    }
++  }
++
++  ~AndroidNativeWindowSurface() override {
++    if (window_) {
++      ANativeWindow_release(window_);
++    }
++  }
++
++  TypeIndex GetType() const override {
++    return kTypeIndex_AndroidNativeWindow;
++  }
++
++  ANativeWindow* window() const {
++    return window_;
++  }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out,
++                   uint32_t& height_out) const override;
++
++ private:
++  ANativeWindow* window_;
++};
++
++}  // namespace ui
++}  // namespace rex
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 1ddafd0..a2f36bb 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -1,3 +1,4 @@
++
+ # rexcore - Core utilities library
+ # Foundation types, data structures, and threading primitives
+ 
+@@ -6,7 +7,6 @@ add_library(rexcore OBJECT
+     bit_map.cpp
+     bit_stream.cpp
+     byte_stream.cpp
+-    clock.cpp
+     cvar.cpp
+     exception_handler.cpp
+     filesystem.cpp
+@@ -26,8 +26,7 @@ add_library(rex::core ALIAS rexcore)
+ 
+ if(APPLE)
+     # Apple's libc++ still gates std::jthread/std::stop_token behind the
+-    # experimental-library feature flag. Only timer_queue.cpp uses them, and
+-    # neither type crosses a header boundary.
++    # experimental-library feature flag.
+     set_source_files_properties(timer_queue.cpp PROPERTIES
+         COMPILE_OPTIONS "-fexperimental-library")
+ endif()
+@@ -53,9 +52,32 @@ if(WIN32)
+         threading_win.cpp
+     )
+     target_compile_definitions(rexcore PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
++
++elseif(ANDROID)
++    # Android ARM64: POSIX-compatible system sources.
++    # Fiber implementation will be supplied by the Android backend.
++       target_sources(rexcore PRIVATE
++        atomic_posix.cpp
++        clock_posix.cpp
++        dbg_posix.cpp
++        dynlib_posix.cpp
++        exception_handler_posix.cpp
++        filesystem_posix.cpp
++        fiber_android.cpp
++        fiber_android.S
++        mapped_memory_posix.cpp
++        math_gcc.cpp
++        memory_posix.cpp
++        platform/console_posix.cpp
++        platform/env_posix.cpp
++        seh_posix.cpp
++        socket_posix.cpp
++        system_posix.cpp
++        threading_posix.cpp
++    )
++
+ elseif(UNIX)
+-    # Linux and macOS/Darwin share the POSIX sources; Darwin-specific behavior
+-    # is selected inside them with #if defined(__APPLE__).
++    # Linux and macOS/Darwin POSIX sources.
+     target_sources(rexcore PRIVATE
+         atomic_posix.cpp
+         clock_posix.cpp
+@@ -76,8 +98,7 @@ elseif(UNIX)
+     )
+ endif()
+ 
+-# Xenos data-format layer (stateless; headers under include/rex/graphics/).
+-# The GPU emulation consuming it lives in the rexgpu-xenos plugin.
++# Xenos data-format layer
+ target_sources(rexcore PRIVATE
+     ${PROJECT_SOURCE_DIR}/src/graphics/xenos.cpp
+     ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/info.cpp
+@@ -100,6 +121,8 @@ target_include_directories(rexcore PRIVATE
+ 
+ if(APPLE)
+     target_link_libraries(rexcore PRIVATE pthread)
++elseif(ANDROID)
++    target_link_libraries(rexcore PRIVATE android dl)
+ elseif(UNIX)
+     target_link_libraries(rexcore PRIVATE pthread rt dl)
+ endif()
+@@ -119,6 +142,7 @@ target_link_libraries(rexcore
+ if(REXGLUE_USE_D3D12)
+     target_compile_definitions(rexcore PUBLIC REX_HAS_D3D12=1)
+ endif()
++
+ if(REXGLUE_USE_VULKAN)
+     target_compile_definitions(rexcore PUBLIC REX_HAS_VULKAN=1)
+ endif()
+@@ -134,4 +158,4 @@ if(REXGLUE_ENABLE_PERF_COUNTERS)
+     target_sources(rexcore PRIVATE perf/counter.cpp)
+     target_compile_definitions(rexcore PUBLIC
+         $<$<NOT:$<CONFIG:Release>>:REXGLUE_ENABLE_PERF_COUNTERS>)
+-endif()
++endif()
+\ No newline at end of file
+diff --git a/src/core/fiber_android.S b/src/core/fiber_android.S
+new file mode 100644
+index 0000000..71cdc32
+--- /dev/null
++++ b/src/core/fiber_android.S
+@@ -0,0 +1,57 @@
++.text
++.align  2
++
++.global rex_fiber_switch
++.type rex_fiber_switch, %function
++
++// void rex_fiber_switch(void* from, void* to)
++//
++// Context layout:
++//   x19-x29 : offset   0
++//   d8-d15  : offset  88
++//   sp      : offset 152
++//   lr      : offset 160
++
++rex_fiber_switch:
++    // Save callee-saved integer registers.
++    stp x19, x20, [x0, #0]
++    stp x21, x22, [x0, #16]
++    stp x23, x24, [x0, #32]
++    stp x25, x26, [x0, #48]
++    stp x27, x28, [x0, #64]
++    str x29,      [x0, #80]
++
++    // Save callee-saved floating-point registers.
++    stp d8, d9,   [x0, #88]
++    stp d10, d11, [x0, #104]
++    stp d12, d13, [x0, #120]
++    stp d14, d15, [x0, #136]
++
++    // Save stack pointer and link register.
++    mov x9, sp
++    str x9,  [x0, #152]
++    str x30, [x0, #160]
++
++    // Restore target integer registers.
++    ldp x19, x20, [x1, #0]
++    ldp x21, x22, [x1, #16]
++    ldp x23, x24, [x1, #32]
++    ldp x25, x26, [x1, #48]
++    ldp x27, x28, [x1, #64]
++    ldr x29,      [x1, #80]
++
++    // Restore target floating-point registers.
++    ldp d8, d9,   [x1, #88]
++    ldp d10, d11, [x1, #104]
++    ldp d12, d13, [x1, #120]
++    ldp d14, d15, [x1, #136]
++
++    // Restore target stack pointer and return address.
++    ldr x9,  [x1, #152]
++    ldr x30, [x1, #160]
++    mov sp, x9
++    ret
++
++.size rex_fiber_switch, .-rex_fiber_switch
++
++.section .note.GNU-stack,"",%progbits
+diff --git a/src/core/fiber_android.cpp b/src/core/fiber_android.cpp
+new file mode 100644
+index 0000000..9f514dd
+--- /dev/null
++++ b/src/core/fiber_android.cpp
+@@ -0,0 +1,97 @@
++﻿/**
++ * @file        rex/core/fiber_android.cpp
++ * @brief       Android ARM64 fiber backend.
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <rex/thread/fiber.h>
++
++#include <algorithm>
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++
++namespace rex::thread {
++
++thread_local Fiber* Fiber::tls_current_ = nullptr;
++
++// Implemented in fiber_android.S.
++extern "C" void rex_fiber_switch(void* from, void* to);
++
++Fiber* Fiber::ConvertCurrentThread() {
++  auto* fiber = new Fiber();
++
++  fiber->is_thread_fiber_ = true;
++  tls_current_ = fiber;
++
++  return fiber;
++}
++
++Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
++  if (!entry) {
++    return nullptr;
++  }
++
++  auto* fiber = new Fiber();
++
++  fiber->entry_ = entry;
++  fiber->arg_ = arg;
++
++  // AArch64 requires a 16-byte aligned stack pointer.
++  stack_size = std::max(stack_size, static_cast<size_t>(64 * 1024));
++  fiber->stack_.resize(stack_size);
++
++  uintptr_t stack_top =
++      reinterpret_cast<uintptr_t>(fiber->stack_.data() + fiber->stack_.size());
++
++  stack_top &= ~static_cast<uintptr_t>(0xF);
++
++  fiber->context_.sp = reinterpret_cast<void*>(stack_top);
++  fiber->context_.lr = reinterpret_cast<void*>(&Fiber::Trampoline);
++
++  return fiber;
++}
++
++void Fiber::Trampoline() {
++  Fiber* fiber = tls_current_;
++
++  if (!fiber || !fiber->entry_) {
++    std::abort();
++  }
++
++  fiber->entry_(fiber->arg_);
++
++  // A fiber entry must not return to an arbitrary stack address.
++  std::abort();
++}
++
++void Fiber::SwitchTo(Fiber* target) {
++  Fiber* from = tls_current_;
++
++  assert(from != nullptr);
++  assert(target != nullptr);
++  assert(from != target);
++
++  tls_current_ = target;
++
++  rex_fiber_switch(&from->context_, &target->context_);
++}
++
++void Fiber::Destroy() {
++  if (is_thread_fiber_) {
++    assert(this == tls_current_);
++    tls_current_ = nullptr;
++  } else {
++    assert(this != tls_current_ &&
++           "Destroy called on the currently running fiber");
++  }
++
++  delete this;
++}
++
++}  // namespace rex::thread
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 5bd3dc5..2234ff7 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-# rexui
++﻿# rexui
+ 
+ # Core UI sources
+ set(REXUI_CORE_SOURCES
+@@ -72,6 +72,10 @@ elseif(APPLE)
+     set(REXUI_PLATFORM_SOURCES
+         surface_mac.cpp
+     )
++elseif(ANDROID)
++    set(REXUI_PLATFORM_SOURCES
++        surface_android.cpp
++    )
+ else()
+     set(REXUI_PLATFORM_SOURCES
+         surface_gnulinux.cpp
+@@ -146,7 +150,7 @@ if(REXGLUE_USE_VULKAN)
+ endif()
+ 
+ # Platform-specific dependencies
+-if(UNIX AND NOT APPLE)
++if(UNIX AND NOT APPLE AND NOT ANDROID)
+     find_package(PkgConfig REQUIRED)
+     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+     # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
+@@ -161,6 +165,8 @@ if(UNIX AND NOT APPLE)
+         ${X11_XCB_LIBRARIES}
+         ${WAYLAND_LIBRARIES}
+     )
++elseif(ANDROID)
++    target_link_libraries(rexui PUBLIC android)
+ elseif(APPLE)
+     target_link_libraries(rexui PRIVATE "-framework CoreFoundation")
+ endif()
+@@ -174,3 +180,6 @@ if(REXGLUE_USE_D3D12)
+     target_link_libraries(rexui PUBLIC dxc-headers)
+ endif()
+ 
++
++
++
+diff --git a/src/ui/surface_android.cpp b/src/ui/surface_android.cpp
+new file mode 100644
+index 0000000..6d51849
+--- /dev/null
++++ b/src/ui/surface_android.cpp
+@@ -0,0 +1,26 @@
++﻿#include <rex/ui/surface_android.h>
++
++namespace rex {
++namespace ui {
++
++bool AndroidNativeWindowSurface::GetSizeImpl(
++    uint32_t& width_out,
++    uint32_t& height_out) const {
++  if (!window_) {
++    return false;
++  }
++
++  const int32_t width = ANativeWindow_getWidth(window_);
++  const int32_t height = ANativeWindow_getHeight(window_);
++
++  if (width <= 0 || height <= 0) {
++    return false;
++  }
++
++  width_out = static_cast<uint32_t>(width);
++  height_out = static_cast<uint32_t>(height);
++  return true;
++}
++
++}  // namespace ui
++}  // namespace rex
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 2251429..8f44396 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -1,4 +1,4 @@
+-/**
++﻿/**
+  * @file        ui/window_sdl.cpp
+  * @brief       SDL3 implementation of the Window abstraction
+  *
+@@ -33,8 +33,9 @@
+ #elif REX_PLATFORM_MAC
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <SDL3/SDL_metal.h>
+-
+ #include <rex/ui/surface_mac.h>
++#elif REX_PLATFORM_ANDROID
++#include <rex/ui/surface_android.h>
+ #else
+ #include <X11/Xlib-xcb.h>
+ #include <rex/ui/surface_gnulinux.h>
+@@ -398,6 +399,15 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+       SDL_Metal_DestroyView(metal_view);
+     }
+   }
++#elif REX_PLATFORM_ANDROID
++  if (allowed_types & Surface::kTypeFlag_AndroidNativeWindow) {
++    SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
++    auto* native_window = static_cast<ANativeWindow*>(
++        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
++    if (native_window) {
++      return std::make_unique<AndroidNativeWindowSurface>(native_window);
++    }
++  }
+ #else
+   SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
+   if (allowed_types & Surface::kTypeFlag_WaylandSurface) {
+@@ -589,3 +599,5 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
+ }
+ 
+ }  // namespace rex::ui
++
++
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index f102b56..d9af1b9 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-# Third-party vendored dependencies for ReXGlue
++﻿# Third-party vendored dependencies for ReXGlue
+ include(${PROJECT_SOURCE_DIR}/cmake/rexglue_vulkan_stack.cmake)
+ 
+ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+@@ -64,7 +64,7 @@ if(REXGLUE_BUILD_TESTS)
+ endif()
+ 
+ foreach(submodule ${REQUIRED_SUBMODULES})
+-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${submodule}/.git")
++    if(NOT IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/${submodule}")
+         message(FATAL_ERROR
+             "Git submodule '${submodule}' is not initialized.\n"
+             "Please run: git submodule update --init --recursive\n"
+@@ -279,7 +279,7 @@ set(SDL_DIALOG ON CACHE BOOL "" FORCE)
+ set(SDL_TRAY OFF CACHE BOOL "" FORCE)
+ set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+ 
+-# Disable graphics APIs (unused without video) — only on non-Apple
++# Disable graphics APIs (unused without video) â€” only on non-Apple
+ set(SDL_OPENGL OFF CACHE BOOL "" FORCE)
+ set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+ 
+@@ -290,7 +290,7 @@ set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
+ 
+ # Linux video and audio backends. Both video drivers are always built so the
+ # one in use stays a runtime choice.
+-if(UNIX AND NOT APPLE)
++if(UNIX AND NOT APPLE AND NOT ANDROID)
+     set(SDL_X11               ON  CACHE BOOL "" FORCE)
+     set(SDL_WAYLAND           ON  CACHE BOOL "" FORCE)
+     set(SDL_ALSA              ON  CACHE BOOL "" FORCE)
+@@ -702,3 +702,5 @@ set_target_properties(libavutil libavcodec PROPERTIES
+     C_VISIBILITY_PRESET hidden
+     VISIBILITY_INLINES_HIDDEN ON
+     FOLDER "FFmpeg")
++
++
