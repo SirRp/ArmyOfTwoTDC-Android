@@ -1,0 +1,79 @@
+
+name: Android SDK Core Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-sdk-core:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK 28.2
+        run: sdkmanager "ndk;28.2.13676358"
+
+      - name: Download SDK release
+        shell: bash
+        run: |
+          curl -L --fail --retry 3 \
+            "https://github.com/BrewSparrow/ArmyOfTwoTDC-Recomp/releases/download/1.7/Ao2TDC-win64.zip" \
+            -o "$RUNNER_TEMP/Ao2TDC-win64.zip"
+
+      - name: Extract SDK
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ao2dc-sdk"
+          unzip -q "$RUNNER_TEMP/Ao2TDC-win64.zip" -d "$RUNNER_TEMP/ao2dc-sdk"
+
+          SDK_CMAKE="$(find "$RUNNER_TEMP/ao2dc-sdk" \
+            -path '*/thirdparty/rexglue-sdk/CMakeLists.txt' \
+            -print -quit)"
+
+          if [ -z "$SDK_CMAKE" ]; then
+            echo "SDK CMakeLists.txt not found"
+            exit 1
+          fi
+
+          echo "SDK_DIR=$(dirname "$SDK_CMAKE")" >> "$GITHUB_ENV"
+
+      - name: Apply Android SDK patch
+        shell: bash
+        run: |
+          cd "$SDK_DIR"
+          git apply --check \
+            "$GITHUB_WORKSPACE/thirdparty/patches/0037-android-arm64-sdk-support.patch"
+          git apply --ignore-whitespace \
+            "$GITHUB_WORKSPACE/thirdparty/patches/0037-android-arm64-sdk-support.patch"
+
+      - name: Configure Android ARM64
+        shell: bash
+        run: |
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+
+          cmake -S "$SDK_DIR" -B "$RUNNER_TEMP/android-sdk-build" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_USE_D3D12=OFF \
+            -DREXGLUE_USE_VULKAN=ON \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DREXGLUE_ENABLE_PERF_COUNTERS=OFF \
+            -DREXGLUE_BUILD_TESTS=OFF \
+            -DREXGLUE_ENABLE_FIDELITYFX=OFF
+
+      - name: Build rexcore
+        run: |
+          cmake --build "$RUNNER_TEMP/android-sdk-build" \
+            --target rexcore \
+            --parallel 2
