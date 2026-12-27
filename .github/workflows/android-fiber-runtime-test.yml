@@ -6,6 +6,8 @@ on:
   push:
     paths:
       - 'android-compat-test/fiber_runtime_test.cpp'
+      - 'android-compat-test/fiber_register_direct_test.cpp'
+      - 'android-compat-test/fiber_register_direct.S'
       - 'thirdparty/patches/0037-android-arm64-sdk-support.patch'
       - '.github/workflows/android-fiber-runtime-test.yml'
 
@@ -55,7 +57,7 @@ jobs:
         with:
           packages: 'ndk;28.2.13676358'
 
-      - name: Build Android ARM64 executable
+      - name: Build Android ARM64 tests
         shell: bash
         run: |
           set -euo pipefail
@@ -63,37 +65,44 @@ jobs:
           NDK="$ANDROID_HOME/ndk/28.2.13676358"
           CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
 
-          "$CLANG" \
-            -std=c++23 \
-            -O2 \
-            -Wall -Wextra \
-            -I "$SDK_DIR/include" \
+          COMMON=(
+            -std=c++23
+            -O2
+            -Wall
+            -Wextra
+            -I "$SDK_DIR/include"
+          )
+
+          "$CLANG" "${COMMON[@]}" \
             "$GITHUB_WORKSPACE/android-compat-test/fiber_runtime_test.cpp" \
             "$SDK_DIR/src/core/fiber_android.cpp" \
             "$SDK_DIR/src/core/fiber_android.S" \
             -o fiber_runtime_test
 
-          file fiber_runtime_test
+          "$CLANG" "${COMMON[@]}" \
+            "$GITHUB_WORKSPACE/android-compat-test/fiber_register_direct_test.cpp" \
+            "$GITHUB_WORKSPACE/android-compat-test/fiber_register_direct.S" \
+            "$SDK_DIR/src/core/fiber_android.S" \
+            -o fiber_register_direct_test
 
-      - name: Package Android ARM64 executable
+          file fiber_runtime_test
+          file fiber_register_direct_test
+
+      - name: Package Android ARM64 tests
         shell: bash
         run: |
           set -euo pipefail
 
           NDK="$ANDROID_HOME/ndk/28.2.13676358"
-          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
           cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" .
 
-          echo "Executable dependencies:"
-          "$LLVM/llvm-readelf" -d fiber_runtime_test |
-            grep NEEDED
-
-      - name: Upload Android ARM64 executable
+      - name: Upload Android ARM64 executables
         uses: actions/upload-artifact@v4
         with:
-          name: android-arm64-fiber-runtime-test
+          name: android-arm64-fiber-tests
           path: |
             fiber_runtime_test
+            fiber_register_direct_test
             libc++_shared.so
           if-no-files-found: error
