@@ -1,0 +1,30 @@
+name: Android ARM64 ucontext Compatibility Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-ucontext:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;28.2.13676358'
+
+      - name: Compile ucontext test
+        run: |
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++" \
+            android-compat-test/ucontext_test.cpp \
+            -o ucontext_test
+
+      - name: Check ucontext symbols
+        run: |
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$LLVM/llvm-nm" -u ucontext_test
