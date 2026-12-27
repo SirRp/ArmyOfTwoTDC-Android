@@ -1,0 +1,99 @@
+
+name: Android ARM64 Fiber Runtime Test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'android-compat-test/fiber_runtime_test.cpp'
+      - 'thirdparty/patches/0037-android-arm64-sdk-support.patch'
+      - '.github/workflows/android-fiber-runtime-test.yml'
+
+jobs:
+  build-runtime-test:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download official SDK build kit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          curl -fL --retry 3 \
+            "https://github.com/BrewSparrow/ArmyOfTwoTDC-Recomp/releases/download/1.7/Ao2TDC-win64.zip" \
+            -o "$RUNNER_TEMP/Ao2TDC-win64.zip"
+
+          mkdir -p "$RUNNER_TEMP/sdk-kit"
+          unzip -q "$RUNNER_TEMP/Ao2TDC-win64.zip" \
+            -d "$RUNNER_TEMP/sdk-kit"
+
+          SDK_DIR="$(find "$RUNNER_TEMP/sdk-kit" \
+            -type f \
+            -path '*/thirdparty/rexglue-sdk/CMakeLists.txt' \
+            -printf '%h\n' -quit)"
+
+          test -n "$SDK_DIR"
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Apply Android ARM64 patch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$SDK_DIR"
+
+          PATCH="$GITHUB_WORKSPACE/thirdparty/patches/0037-android-arm64-sdk-support.patch"
+
+          git apply --check "$PATCH"
+          git apply --ignore-whitespace "$PATCH"
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;28.2.13676358'
+
+      - name: Build Android ARM64 executable
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
+
+          "$CLANG" \
+            -std=c++23 \
+            -O2 \
+            -Wall -Wextra \
+            -I "$SDK_DIR/include" \
+            "$GITHUB_WORKSPACE/android-compat-test/fiber_runtime_test.cpp" \
+            "$SDK_DIR/src/core/fiber_android.cpp" \
+            "$SDK_DIR/src/core/fiber_android.S" \
+            -o fiber_runtime_test
+
+          file fiber_runtime_test
+
+      - name: Package Android ARM64 executable
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" .
+
+          echo "Executable dependencies:"
+          "$LLVM/llvm-readelf" -d fiber_runtime_test |
+            grep NEEDED
+
+      - name: Upload Android ARM64 executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-fiber-runtime-test
+          path: |
+            fiber_runtime_test
+            libc++_shared.so
+          if-no-files-found: error
