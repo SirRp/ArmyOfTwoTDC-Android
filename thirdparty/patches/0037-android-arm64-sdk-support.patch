@@ -1,5 +1,14 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 9b3cdf5..56c66b8 100644
+@@ -4,5 +4,7 @@
+-if(APPLE)
++if(ANDROID)
++    set(REXGLUE_LANGUAGES C CXX ASM)
++elseif(APPLE)
+     set(REXGLUE_LANGUAGES C CXX OBJC OBJCXX)
+ else()
+     set(REXGLUE_LANGUAGES C CXX)
+ endif()
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -158,6 +158,12 @@ if(WIN32)
