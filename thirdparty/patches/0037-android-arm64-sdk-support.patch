@@ -2,7 +2,7 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 9b3cdf5..56c66b8 100644
 @@ -4,5 +4,7 @@
 -if(APPLE)
-+if(ANDROID)
++if(CMAKE_SYSTEM_NAME STREQUAL "Android")
 +    set(REXGLUE_LANGUAGES C CXX ASM)
 +elseif(APPLE)
      set(REXGLUE_LANGUAGES C CXX OBJC OBJCXX)
